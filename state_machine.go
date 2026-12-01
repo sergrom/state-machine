@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"sync"
 	"time"
 )
@@ -24,6 +25,19 @@ type transitionKey struct {
 	name   string
 }
 
+// NodeSpec associates a task status with its handler.
+type NodeSpec struct {
+	Name    string
+	Handler Handler
+}
+
+// TransitionSpec maps a named transition from one task status to another.
+type TransitionSpec struct {
+	Name       string `json:"name"`
+	FromStatus string `json:"fromStatus"`
+	ToStatus   string `json:"toStatus"`
+}
+
 // StateMachine dispatches tasks to handlers by status and resolves their transitions.
 // Configure the machine and register its nodes and transitions before calling Start.
 type StateMachine struct {
@@ -36,6 +50,7 @@ type StateMachine struct {
 	transitions      map[transitionKey]string
 	cancel           context.CancelFunc
 	done             chan struct{}
+	statistics       rollingStatistics
 }
 
 // NewStateMachine creates a machine with one worker, three attempts per status,
@@ -85,46 +100,82 @@ func (s *StateMachine) WithIdlePollInterval(idlePollInterval time.Duration) *Sta
 	return s
 }
 
-// AddNode registers the handler for the status named by nodeName.
-func (s *StateMachine) AddNode(nodeName string, handler Handler) error {
+// AddNodes registers all nodes atomically and returns the first validation error.
+// An empty batch succeeds without changing the machine.
+func (s *StateMachine) AddNodes(nodes ...NodeSpec) error {
+	if len(nodes) == 0 {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.done != nil {
 		return errors.New("cannot register a node during a run")
 	}
-	if nodeName == "" || handler == nil {
-		return errors.New("node requires a status and a handler")
-	}
-	if _, exists := s.nodes[nodeName]; exists {
-		return fmt.Errorf("handler for status %q is already registered", nodeName)
+
+	pending := make(map[string]Handler, len(nodes))
+	for i, node := range nodes {
+		if node.Name == "" || node.Handler == nil {
+			return fmt.Errorf("node %d (%q) requires a status and a handler", i+1, node.Name)
+		}
+		if _, exists := s.nodes[node.Name]; exists {
+			return fmt.Errorf("handler for status %q is already registered", node.Name)
+		}
+		if _, exists := pending[node.Name]; exists {
+			return fmt.Errorf("duplicate handler for status %q in batch", node.Name)
+		}
+		pending[node.Name] = node.Handler
 	}
 	if s.nodes == nil {
-		s.nodes = make(map[string]Handler)
+		s.nodes = pending
+	} else {
+		maps.Copy(s.nodes, pending)
 	}
-	s.nodes[nodeName] = handler
 	return nil
 }
 
+// AddNode registers the handler for the status named by nodeName.
+func (s *StateMachine) AddNode(nodeName string, handler Handler) error {
+	return s.AddNodes(NodeSpec{Name: nodeName, Handler: handler})
+}
+
 // AddTransition registers the destination for a transition name and source status.
-// The same name may be used with different source statuses. A destination without
-// a handler is terminal and the provider should keep such tasks out of the queue.
 func (s *StateMachine) AddTransition(transitionName, fromStatus, toStatus string) error {
+	return s.AddTransitions(TransitionSpec{Name: transitionName, FromStatus: fromStatus, ToStatus: toStatus})
+}
+
+// AddTransitions registers all rules atomically and returns the first validation
+// error. An empty batch succeeds without changing the machine. The same name
+// may be used with different source statuses. A destination without a handler
+// is terminal and the provider should keep such tasks out of the queue.
+func (s *StateMachine) AddTransitions(rules ...TransitionSpec) error {
+	if len(rules) == 0 {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.done != nil {
 		return errors.New("cannot register a transition during a run")
 	}
-	if transitionName == "" || fromStatus == "" || toStatus == "" {
-		return errors.New("transition requires a name, source status, and destination status")
-	}
-	key := transitionKey{status: fromStatus, name: transitionName}
-	if _, exists := s.transitions[key]; exists {
-		return fmt.Errorf("transition %q from status %q is already registered", transitionName, fromStatus)
+
+	pending := make(map[transitionKey]string, len(rules))
+	for i, rule := range rules {
+		if rule.Name == "" || rule.FromStatus == "" || rule.ToStatus == "" {
+			return fmt.Errorf("transition %d (%q) requires a name, source status, and destination status", i+1, rule.Name)
+		}
+		key := transitionKey{status: rule.FromStatus, name: rule.Name}
+		if _, exists := s.transitions[key]; exists {
+			return fmt.Errorf("transition %q from status %q is already registered", key.name, key.status)
+		}
+		if _, exists := pending[key]; exists {
+			return fmt.Errorf("duplicate transition %q from status %q in batch", key.name, key.status)
+		}
+		pending[key] = rule.ToStatus
 	}
 	if s.transitions == nil {
-		s.transitions = make(map[transitionKey]string)
+		s.transitions = pending
+	} else {
+		maps.Copy(s.transitions, pending)
 	}
-	s.transitions[key] = toStatus
 	return nil
 }
 
@@ -222,6 +273,8 @@ func (s *StateMachine) runWorker(ctx context.Context) {
 			if err := s.provider.SaveProcessResult(processCtx, task, result); err != nil {
 				log.Printf("statemachine: save result for status %q: %v", result.Status, err)
 				waitForPoll(ctx, errorRetryInterval)
+			} else if result.Err == nil {
+				s.statistics.recordTransition(result.Status, result.TransitionName)
 			}
 		}
 	}
@@ -255,6 +308,7 @@ func (s *StateMachine) processTask(ctx context.Context, task Task) ProcessResult
 		startedAt := time.Now()
 		transition, err := handler(ctx, task)
 		result.Duration = time.Since(startedAt)
+		s.statistics.recordHandler(status, err != nil, result.Duration)
 		result.TransitionName = transition.TransitionName
 		result.Err = err
 		if err == nil {
